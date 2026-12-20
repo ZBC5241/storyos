@@ -2609,16 +2609,17 @@ let MODE = 'ljc';   /* ljc/hyc = 单店隔离；all = 店长合并账号(zbc)可
    账号=员工姓名；账号→门店归属写在网页里，登录后自动进对应门店；zbc=店长合并账号可切两店。
    口令只存 SHA-256 指纹，不存明文；本机改的密码只存在这台设备浏览器里。
    登录态=浏览器本地一条带时间戳的记录（48 小时），退出即清；刷新后按记录的门店进店。 */
-/* 【18号 2026-11-12 23:00】名单按两店 11 月最新底表「月度任务」+ 看板现役人员口径更新：
-   张赫桐已不在现役名单（撤），新增乔玉宇/高若彤，张梅B→张梅、王莹莹B→王莹莹（与看板归一后一致）；
-   田蕊不背任务但仍在册，保留。李家村 4 人不变。 */
+/* 【18号 2026-12-20】按晨哥指令：华阳城只保留李俊琪一人，其余账号（张梅/王莹莹/乔玉宇/高若彤/田蕊）全部删除。
+   李俊琪密码改为专属 HYC（全局指纹写死，不依赖本机 localStorage）。李家村 4 人 + 店长 zbc 不变。 */
 const SB_ACCOUNTS = {
   /* 李家村万达 */ '邵乐乐':['ljc'], '杨丽华':['ljc'], '李泽':['ljc'], '张博晨':['ljc'],
-  /* 华阳城   */ '李俊琪':['hyc'], '张梅':['hyc'], '王莹莹':['hyc'], '乔玉宇':['hyc'], '高若彤':['hyc'], '田蕊':['hyc'],
+  /* 华阳城   */ '李俊琪':['hyc'],
   /* 店长(可切双店) */ 'zbc':['all']
 };
-/* 旧写法兼容：员工一时改不过来，输带 B 的旧名也能进（不是额外账号，映射到同一个人） */
-const SB_NAME_ALIASES = { '张梅B':'张梅', '王莹莹B':'王莹莹' };
+/* 账号专属密码（全局指纹，优先于统一口令）：李俊琪=HYC */
+const SB_PWD_USER = { '李俊琪': '57bf4db4cd0784bf802c091c06f0111714d87d39b1839999c873e2f7730d2a2c' };
+/* 旧写法兼容：华阳城多余账号已删，别名表已清空 */
+const SB_NAME_ALIASES = {};
 const SB_PWD_STAFF = '6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b';  /* 员工统一口令 */
 const SB_PWD_BOSS  = '1b527626476d0b34565bc1ed5db94a5afbd946fa618ea3441dd5bae7dc84a97a';  /* 店长口令 */
 const SB_PWD_KEY   = 'storyos_local_pwd_v1';   /* 本机改密覆盖表：{账号: 新口令指纹} */
@@ -2663,6 +2664,8 @@ function sbHash(str){
   return H.map(x => x.toString(16).padStart(8,'0')).join('');
 }
 function sbPwdExpected(user){
+  /* 账号专属密码（如李俊琪=HYC）全局最高优先，确保不被本机旧改密覆盖 */
+  if(SB_PWD_USER && SB_PWD_USER[user]) return SB_PWD_USER[user];
   try{
     const m = JSON.parse(localStorage.getItem(SB_PWD_KEY) || '{}');
     if(m && m[user]) return m[user];
