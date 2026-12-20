@@ -97,11 +97,36 @@ def geo_lookup(ip, cache):
         return loc
 
 
-# 【18号 2026-11-13 18:46】门店坐标：判定「在哪家店」的基准。门店搬迁只改这里。
+# 【18号 2026-11-19】门店坐标：用审计日志里店员真实 GPS 打卡点反推（比网查坐标更准）。
+# 晨哥口径：只看 GPS，1 公里内就写门店名；不写「在店/店外」、不写距离、不写省市区。
+# 判定闭环：只看 GPS 到这些点的距离，不再按账号归属硬套，也不查网络定位。
 STORES = [
-    ('李家村万达', 34.24347, 108.96173),   # 碑林区雁塔北路8号
-    ('华阳城', 34.279786, 109.071555),     # 灞桥区长乐东路与纺渭路交叉口西北角
+    ('李家村万达', 34.24530, 108.95609),   # 张博晨/邵乐乐/杨丽华/李泽 真实打卡点（碑林区）
+    ('华阳城',     34.28181, 109.06738),   # 李俊琪/张梅/田蕊 真实打卡点（灞桥区）
+    ('朝阳益田',   34.27072, 108.96843),   # 张哲B 固定打卡点（新城区长乐西路 益田假日世界）
+    ('高新片区',   34.27517, 108.85581),   # zbc/xyz 打卡点（莲湖区，无对应门店名，标注片区）
+    ('大兴龙湖',   34.24016, 108.86723),   # 陈妙/xzy 打卡点（雁塔区方向）
 ]
+
+# 【18号 2026-11-19】账号 → 本人所属门店：只在【没 GPS】时兜底写门店名。
+# 有 GPS 时一律按 GPS 坐标判（见 classify_store），不看这里的归属，也不写店内店外。
+ACCT_STORE = {
+    # 李家村万达（config accounts: ljc）
+    '张博晨': '李家村万达', 'zbc': '李家村万达', 'ZBC': '李家村万达',
+    '张博成': '李家村万达', 'cndlzhangzhe': '李家村万达',
+    '邵乐乐': '李家村万达', 'sll': '李家村万达',
+    '杨丽华': '李家村万达', 'ylh': '李家村万达',
+    '李泽': '李家村万达',
+    # 华阳城（config accounts: hyc）
+    '李俊琪': '华阳城', 'lijunqi': '华阳城', 'ljunqi': '华阳城',
+    '张梅': '华阳城', '张梅B': '华阳城',
+    '田蕊': '华阳城', '王莹莹': '华阳城', '乔玉宇': '华阳城', '高若彤': '华阳城',
+    # 朝阳益田（张哲B 固定 GPS 打卡点在长乐西路益田假日世界）
+    '张哲B': '朝阳益田', '张哲': '朝阳益田',
+    # 莲湖/高新片区、大兴龙湖（按固定 GPS 打卡点兜底）
+    'xyz': '高新片区', '陈妙': '大兴龙湖',
+}
+_STORE_COORD = {name: (lat, lng) for name, lat, lng in STORES}
 
 
 def _to_float(v):
@@ -125,46 +150,96 @@ def _fmt_dist(d):
     return ('%d 米' % round(d)) if d < 1000 else ('%.1f km' % (d / 1000.0))
 
 
-def classify_store(lat, lng):
-    """按到已知门店坐标的距离判定在哪家店；>300 米算店外，并给出最近门店与距离。"""
+def classify_store(lat, lng, acct='', cache=None):
+    """【18号 2026-11-20 晨哥定稿口径】只用 GPS 定位，字要短、不写店内店外、不写距离。
+
+      - 有 GPS：找最近的门店坐标，1 公里内 → 直接写门店名（如「李家村万达」「朝阳益田」）；
+                1 公里外 → 写 GPS 反查的【短地名「区·街道」】（如「新城区·长乐中路街道」），
+                           看得懂在哪、不硬套「XX 附近」、不写坐标数字/位置码。
+      - 没 GPS：写本人所属门店名（ACCT_STORE），没有归属就留空（页面显示「未记录」）。
+      - 地名查不到就留空（页面显示「未记录」），不猜、不编。
+    """
+    if lat is None or lng is None:
+        return ACCT_STORE.get(acct, '') or ''   # 没定位 → 默认写本人所属门店名
     best = None
     for name, slat, slng in STORES:
         d = haversine(lat, lng, slat, slng)
         if best is None or d < best[1]:
             best = (name, d)
     name, d = best
-    if d <= 300:
-        return '在店：%s（约 %s）' % (name, _fmt_dist(d))
-    return '店外 · 距 %s %s' % (name, _fmt_dist(d))
+    if d <= 1000:
+        return name                              # 1 公里内：直接门店名
+    return reverse_geo(lat, lng, cache if cache is not None else {})  # 1 公里外：真实短地名
+
+
+def _simplify_zh(s):
+    """接口偶尔返回繁体，常见字转简体。"""
+    for tr, sm in (('區', '区'), ('長', '长'), ('蓮', '莲'), ('陽', '阳'),
+                   ('橋', '桥'), ('靈', '灵'), ('鄭', '郑'), ('東', '东'), ('廣', '广')):
+        s = s.replace(tr, sm)
+    return s
 
 
 def reverse_geo(lat, lng, cache):
-    """lat/lng -> 省/市/区 + 精确定位码（plusCode，约 14 米精度）。查不到返回空，不猜。"""
+    """【18号 2026-11-20 晨哥定稿】lat/lng -> 最近的【小区/商场/标志性建筑】名。
+    只用于 1 公里外、要写真实位置的记录，如「通化门地铁站」「华府御园」「泾渭湿地观光园」。
+
+    数据源：高德网页逆地理 /service/regeo 的 pos 字段（"在XXX附近, 在YY旁边, 靠近ZZ路口"），
+    取第一段「在XXX附近」的地标；失败回退 bigdatacloud 的「区·街道」。查不到返回空、不猜。
+    地标相对稳定，按坐标缓存（7 天）；每条 GPS 记录现场走本函数，不拿旧页面顶。"""
     if lat is None or lng is None:
         return ''
-    key = 'g:%.4f,%.4f' % (lat, lng)
+    key = 'gpoi:%.4f,%.4f' % (lat, lng)   # 新命名空间：语义=地标，和旧 gname/g 隔离
     now = time.time()
     hit = cache.get(key)
-    if hit and (hit.get('loc') or now - hit.get('ts', 0) < 86400):
+    if hit and (hit.get('loc') or now - hit.get('ts', 0) < 7 * 86400):
         return hit.get('loc', '')
     loc = ''
+    # —— 主源：高德 regeo 的 pos → 地标名 ——
     try:
-        from urllib.request import urlopen
-        url = ('https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=%s'
-               '&longitude=%s&localityLanguage=zh') % (lat, lng)
-        with urlopen(url, timeout=3) as r:
-            d = json.loads(r.read().decode('utf-8', 'replace'))
-        parts = []
-        for k in ('principalSubdivision', 'city', 'locality'):
-            v = (d.get(k) or '').strip()
-            if v and v not in parts:
-                parts.append(v)
-        plus = (d.get('plusCode') or '').strip()
-        if plus:
-            parts.append('位置码 ' + plus)
-        loc = ' '.join(parts)
+        from urllib.request import Request as _Req, urlopen as _open
+        url = 'https://www.amap.com/service/regeo?longitude=%s&latitude=%s' % (lng, lat)
+        req = _Req(url, headers={'User-Agent': 'Mozilla/5.0', 'Referer': 'https://www.amap.com/'})
+        with _open(req, timeout=4) as r:
+            d = json.loads(r.read().decode('utf-8', 'replace')).get('data') or {}
+        pos = _simplify_zh(str(d.get('pos') or ''))
+        m = re.search(r'在(.+?)附近', pos)
+        if m:
+            land = m.group(1).strip()
+            # 去掉方位/出入口/门的尾巴：地铁站C东南口 / 华府御园(东南门)
+            land = re.sub(r'[A-Za-z]?[东南西北]{1,4}(口|门)$', '', land).strip()
+            land = re.sub(r'[（(][东南西北]{1,4}门[）)]$', '', land).strip()
+            if len(land) > 16:   # 太长（如"如家精选酒店(西安大雁塔大唐不夜城店)"）截到括号前
+                land = re.split(r'[（(]', land)[0].strip()[:16]
+            loc = land
+        # 没有"在XXX附近"但有最近道路，用地名兜底：「区·XX路」
+        if not loc:
+            roads = d.get('road_list') or []
+            if roads and roads[0].get('name'):
+                road = _simplify_zh(roads[0]['name'].strip())
+                district = _simplify_zh(str(d.get('district') or '').strip())
+                loc = (district + '·' + road) if district else road
     except Exception:
         loc = ''
+    # —— 回退：bigdatacloud 的「区·街道」——
+    if not loc:
+        try:
+            from urllib.request import urlopen as _open
+            url = ('https://api.bigdatacloud.net/data/reverse-geocode-client?latitude=%s'
+                   '&longitude=%s&localityLanguage=zh') % (lat, lng)
+            with _open(url, timeout=4) as r:
+                d = json.loads(r.read().decode('utf-8', 'replace'))
+            adm = (d.get('localityInfo') or {}).get('administrative') or []
+            names = []
+            for it in adm:
+                nm = _simplify_zh((it.get('name') or '').strip())
+                if nm and nm not in names:
+                    names.append(nm)
+            district = next((n for n in names if n.endswith('区')), '')
+            street = next((n for n in names if n.endswith(('街道', '镇', '乡')) and n != district), '')
+            loc = (district + '·' + street) if (district and street) else (district or street)
+        except Exception:
+            loc = ''
     cache[key] = {'loc': loc, 'ts': now}
     return loc
 
@@ -191,12 +266,13 @@ def attach_locations(rows):
             lat = _to_float(r.get('lat'))
             lng = _to_float(r.get('lng'))
             if lat is not None and lng is not None:
-                gkey = 'g:%.4f,%.4f' % (lat, lng)
-                before_g = cache.get(gkey)
-                r['geo'] = classify_store(lat, lng)
-                r['geo_addr'] = reverse_geo(lat, lng, cache)
+                gname_key = 'gname:%.4f,%.4f' % (lat, lng)
+                before_g = cache.get(gname_key)
+                r['geo'] = classify_store(lat, lng, r.get('acct', ''), cache)
+                # 【18号 2026-11-20】geo_addr 不再用，留空；1 公里外的短地名写进 geo 字段。
+                r['geo_addr'] = ''
                 r['acc'] = r.get('acc') or ''
-                if cache.get(gkey) != before_g:
+                if cache.get(gname_key) != before_g:
                     dirty = True
             elif r.get('geo') == 'denied':
                 r['geo'] = '拒绝授权'
@@ -286,6 +362,40 @@ def log_bytes():
     return sum(os.path.getsize(p) for p in (SERVER_LOG, AUDIT_LOG) if os.path.exists(p))
 
 
+# 与前端模板 audit_report_template.html 的 IDENTITY_ALIAS 完全一致（真人归并口径）
+_IDENTITY_ALIAS = {
+    'zbc': '张博晨', 'ZBC': '张博晨', '张博成': '张博晨', 'cndlzhangzhe': '张博晨',
+    'ljunqi': '李俊琪', 'sll': '邵乐乐', 'ylh': '杨丽华',
+    'xyz': 'xzy', 'Xzy': 'xzy', '张哲B': '张哲', '张梅B': '张梅', '谢伟B': '谢伟', '解伟B': '谢伟',
+}
+
+
+def _canon_acct(a):
+    a = str(a or '(空)')
+    return _IDENTITY_ALIAS.get(a, a)
+
+
+def _daily_stats(all_rows, gen_day, days=7):
+    """近 N 天每日「真人去重数 / 操作次数」的极小统计（几十字节/天）。
+    供页面只装今天明细时，仍真实呈现「昨天对比」和「近7天趋势」——
+    数字来自全量日志现场聚合，口径与前端 canon 一致，不是估算。"""
+    from datetime import datetime as _dt, timedelta as _td
+    base = _dt.strptime(gen_day, '%Y-%m-%d')
+    out = {}
+    for i in range(days - 1, -1, -1):
+        out[(base - _td(days=i)).strftime('%Y-%m-%d')] = {'p': set(), 'n': 0}
+    for r in all_rows:
+        at = r.get('at') or ''
+        ds = at[:10]
+        if ds not in out or at == '-':
+            continue
+        c = _canon_acct(r.get('acct'))
+        if c != '(空)':
+            out[ds]['p'].add(c)
+        out[ds]['n'] += 1
+    return [{'d': ds, 'p': len(v['p']), 'n': v['n'], 'pl': sorted(v['p'])} for ds, v in out.items()]
+
+
 def build(scope='today', window_days=0, person=None, out=None):
     """线程安全：服务端每收到一条纸条就刷新一次，多个请求并发也不互相写坏文件。
 
@@ -320,6 +430,8 @@ def build(scope='today', window_days=0, person=None, out=None):
             'rows': rows, 'generatedAt': gen, 'lastAt': last,
             'devices': devices, 'accounts': accounts,
             'sysCn': SYS_CN,
+            # 近7天每日真人/次数统计：只装今天明细也能真实画昨天对比与趋势（全量日志现场聚合）
+            'dailyStats': _daily_stats(all_rows, gen[:10], 7),
             'meta': {
                 'scope': scope,
                 'scopeLabel': '今天' if scope == 'today' else ('全部历史' if scope == 'all' else '近 %d 天' % window_days),

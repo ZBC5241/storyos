@@ -57,6 +57,55 @@ AUDIT_GIF = (b'GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff'
              b'\x21\xf9\x04\x01\x00\x00\x00\x00\x2c\x00\x00\x00\x00'
              b'\x01\x00\x01\x00\x00\x02\x02\x44\x01\x00\x3b')   # 1x1 透明 GIF：图片加载成功即代表纸条送达
 
+# ---------- 18号 2026-11-18：登记记录在线页（店长专属，独立门禁）----------
+# 独立账号/密码（admin/admin）从本机私密 config.json 的 auditLogin 读，不进 git、不写死代码。
+# 登录成功后签发 store='all' 票据；页面只认 verify_token()=='all' 的有效票据。
+AUDIT_SESS = 'ljc_audit'                 # 独立会话 Cookie，与看板 / mms 完全隔离
+AUDIT_PAGE_PATH = '/audit-report'
+AUDIT_LOGIN_PATH = '/audit-report/login'
+AUDIT_LOGOUT_PATH = '/audit-report/logout'
+AUDIT_LOGIN_HTML = '''<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>登记记录</title>
+<style>
+:root{color-scheme:light}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;
+ background:#f4f6fb;font-family:-apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;color:#1f2733}
+.card{width:min(92vw,380px);background:#fff;border-radius:16px;padding:32px 26px;
+ box-shadow:0 12px 40px rgba(30,50,90,.10)}
+h1{font-size:20px;margin:0 0 6px}
+.sub{font-size:13px;color:#7a869a;margin:0 0 24px}
+label{display:block;font-size:13px;margin:14px 0 6px;color:#48566b}
+input{width:100%;height:44px;border:1px solid #d8dee9;border-radius:10px;padding:0 14px;font-size:15px;outline:none}
+input:focus{border-color:#3a6df0;box-shadow:0 0 0 3px rgba(58,109,240,.12)}
+button{width:100%;height:46px;margin-top:22px;border:0;border-radius:10px;background:#3a6df0;color:#fff;font-size:16px;font-weight:600;cursor:pointer}
+button:disabled{opacity:.6}
+.err{display:none;margin-top:14px;padding:10px 12px;border-radius:8px;background:#fff1f0;color:#d4380d;font-size:13px}
+</style></head><body>
+<div class="card">
+<h1>登记记录</h1>
+<form id="f">
+<label>账号</label><input id="u" autocomplete="username" placeholder="账号">
+<label>密码</label><input id="p" type="password" autocomplete="current-password" placeholder="密码">
+<button type="submit">登录查看</button>
+</form>
+<div class="err" id="e"></div>
+</div>
+<script>
+var f=document.getElementById('f'),e=document.getElementById('e'),b=f.querySelector('button');
+f.onsubmit=function(ev){
+ ev.preventDefault();e.style.display='none';b.disabled=true;b.textContent='登录中…';
+ fetch('/audit-report/login',{method:'POST',headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({account:document.getElementById('u').value.trim(),password:document.getElementById('p').value})})
+ .then(function(r){return r.json().then(function(j){return {ok:r.ok,j:j}})})
+ .then(function(x){if(x.ok&&x.j.ok){location.href='/audit-report'}else{
+   e.textContent=(x.j&&x.j.error)||'登录失败';e.style.display='block';b.disabled=false;b.textContent='登录查看'}})
+ .catch(function(){e.textContent='网络错误，请重试';e.style.display='block';b.disabled=false;b.textContent='登录查看'});
+};
+</script></body></html>'''
+
 # ---------- 配置 ----------
 def load_config():
     with open(CONFIG_PATH, encoding='utf-8') as f:
@@ -224,6 +273,58 @@ WB_CSS_PATH = os.path.join(os.path.dirname(BASE), 'login.css')
 WB_COOKIE = 'mms_sess'   # 2026-11-08 独立会话名，与 storyos 页面不共用任何 Cookie
 _wb_lock = threading.Lock()
 _wb_render = {'parts_key': None, 'parts': None, 'chars': 0}
+
+# ---------- 审计页分片缓存（2026-12-09）----------
+# /audit-report 现场生成全历史页 gzip 后 ~212KB，Serveo 单响应 >80KB 会断流，
+# 实测今天成功 9 次 / 断流 11 次。复用 workbench 的 split_html，把整页按
+# 单片 gzip ≤70KB 切开，浏览器并发拉齐后本地拼装，彻底绕开隧道大响应限制。
+_audit_lock = threading.Lock()
+_audit_render = {'ts': 0, 'parts': None, 'chars': 0, 'generation': 0, 'building': False}
+AUDIT_CHUNK_TTL = 45  # 分片缓存有效期(秒)。现场生成整页 ~5s，Serveo 对 >2~3s 响应返回 502，
+                      # 故 45s 内复用切片结果；日志有新增时下个周期自动重建，审计页非毫秒级实时场景。
+
+
+def _audit_rebuild():
+    """真正重读日志生成+切片。独立函数供后台线程调用，结果写入 _audit_render。"""
+    now = time.time()
+    try:
+        import audit_report
+        tmp = os.path.join(BASE, 'logs', '_audit_online.html')
+        # 2026-12-09 晨哥定调：页面只看近 7 天（当天情况+近7天趋势），
+        # 全历史 1 万多条塞进去既不看又拖慢。近7天~3000条整页 gzip ~60KB，
+        # 单响应即可过隧道。日志一条不删，需要时命令行 --all 仍可导出全历史。
+        audit_report.build(scope='days', window_days=7, out=tmp)
+        with open(tmp, 'r', encoding='utf-8') as f:
+            s = f.read()
+        parts = split_html(s)
+        with _audit_lock:
+            _audit_render.update(ts=now, parts=parts, chars=len(s),
+                                 generation=_audit_render['generation'] + 1, building=False)
+        log('audit 分片重建 %d 片 / %d 字符（第%d次）'
+            % (len(parts), len(s), _audit_render['generation']))
+    except Exception as ex:
+        log('audit 分片生成失败 %s' % ex)
+        with _audit_lock:
+            _audit_render['building'] = False
+
+
+def audit_chunks(force=False):
+    """返回已缓存的分片；缓存过期时返回现有分片并触发后台重建（不阻塞请求）。
+    关键：现场生成 ~5s 会被 Serveo 判 502，故用户请求永远只读缓存；
+    数据在后台按 TTL 刷新，最多滞后一个生成周期，审计页非毫秒级实时场景可接受。"""
+    now = time.time()
+    with _audit_lock:
+        parts = _audit_render['parts']
+        stale = (not parts) or (now - _audit_render['ts'] >= AUDIT_CHUNK_TTL)
+        building = _audit_render.get('building', False)
+        if stale and not building:
+            _audit_render['building'] = True
+            threading.Thread(target=_audit_rebuild, daemon=True).start()
+    if force and parts and not (now - _audit_render['ts'] < AUDIT_CHUNK_TTL):
+        _audit_rebuild()
+        with _audit_lock:
+            return _audit_render['parts'], _audit_render['chars']
+    return parts, (_audit_render['chars'] if parts else 0)
 
 def wb_meta():
     try:
@@ -634,6 +735,49 @@ class Handler(BaseHTTPRequestHandler):
         return ('%s=%s; Path=/; Max-Age=%d; HttpOnly; Secure; SameSite=Lax'
                 % (WB_COOKIE, token, MMS_TTL_SECONDS))
 
+    # ---------- 登记记录在线页（店长专属）----------
+    def _audit_session_cookie(self, token):
+        return ('%s=%s; Path=/; Max-Age=%d; HttpOnly; Secure; SameSite=Lax'
+                % (AUDIT_SESS, token, TTL_SECONDS))
+
+    def _audit_cookie_token(self):
+        try:
+            c = SimpleCookie()
+            c.load(self.headers.get('Cookie', ''))
+            return c[AUDIT_SESS].value if AUDIT_SESS in c else ''
+        except Exception:
+            return ''
+
+    def _audit_is_boss(self):
+        """只有登记记录专用登录签发的 store=='all' 票据能看；未登录/伪造票据一律挡下。"""
+        return verify_token(self._audit_cookie_token()) == 'all'
+
+    def _do_audit_report(self):
+        # 2026-12-09 下午：改为只装「今天」明细（~338 条 / gzip 27KB / 现场生成 0.6s），
+        # 单响应即可过隧道，分片整套停用。昨天对比/7天趋势靠全量日志聚合的 dailyStats，
+        # 明细/核对数字都来自本轮现场生成，绝不拿旧文件顶替（数据红线）。
+        try:
+            import audit_report
+            tmp = os.path.join(BASE, 'logs', '_audit_online.html')
+            n = audit_report.build(scope='today', out=tmp)
+            with open(tmp, 'rb') as f:
+                body = f.read()
+            self._send(200, body, ctype='text/html; charset=utf-8')
+            log('/audit-report 200 店长查看 单响应今天%d条 %d字节 ip=%s'
+                % (n, len(body), self.client_address[0]))
+        except Exception as ex:
+            log('/audit-report 生成失败 %s ip=%s' % (ex, self.client_address[0]))
+            # 失败如实告知，不拿旧文件冒充最新（数据红线）
+            self._send(500, '<h3>登记记录本轮生成失败，请稍后重试</h3>'.encode('utf-8'))
+
+    def _do_audit_manifest(self):
+        # 2026-12-09 下午：审计页已改单响应直传，分片接口停用（保留路由仅为兼容旧缓存页）。
+        self._send(410, b'{"error":"chunked mode retired, use /audit-report"}',
+                   ctype='application/json; charset=utf-8')
+
+    def _do_audit_chunk(self, idx):
+        self._send(410, b'chunked mode retired', ctype='text/plain; charset=utf-8')
+
     def _do_workbench(self):
         # 隧道 /workbench 现为「空壳状态页」：仅一行字，与 storyos 隧道根同构。
         # 真身工作台在 GitHub Pages(https://zbc5241.github.io/mms/) 登录后验票从本机 8802 下发。
@@ -890,6 +1034,21 @@ class Handler(BaseHTTPRequestHandler):
             except Exception:
                 pass
             return
+        if path == AUDIT_PAGE_PATH:
+            # 登记记录：未登录只给登录页，登录且为店长才现场生成报告
+            if self._audit_is_boss():
+                self._do_audit_report()
+            else:
+                self._send(200, AUDIT_LOGIN_HTML.encode('utf-8'))
+            return
+        if path == AUDIT_LOGIN_PATH:
+            self._send(200, AUDIT_LOGIN_HTML.encode('utf-8'))
+            return
+        if path == AUDIT_LOGOUT_PATH:
+            self._send(302, b'', headers={
+                'Location': AUDIT_PAGE_PATH,
+                'Set-Cookie': '%s=; Path=/; Max-Age=0; HttpOnly; Secure; SameSite=Lax' % AUDIT_SESS})
+            return
         if path == '/':
             body = b'storyos ticket office ok'
             self.send_response(200)
@@ -911,6 +1070,22 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path in ('/workbench', '/workbench/'):
             self._do_workbench()
+            return
+        if path in ('/api/audit/manifest', '/api/audit/chunk'):
+            # 审计分片接口同样只认店长票据，未登录/伪造一律挡下（含数据不落公开仓库）
+            if not self._audit_is_boss():
+                self._send(401, b'{"error":"unauthorized"}',
+                           ctype='application/json; charset=utf-8')
+                return
+            if path.endswith('manifest'):
+                self._do_audit_manifest()
+            else:
+                q = parse_qs(urlparse(self.path).query)
+                try:
+                    idx = int((q.get('i') or ['-1'])[0])
+                except (ValueError, TypeError):
+                    idx = -1
+                self._do_audit_chunk(idx)
             return
         if path in ('/api/wb/manifest', '/api/wb/chunk'):
             q = parse_qs(urlparse(self.path).query)
@@ -1011,7 +1186,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path = urlparse(self.path).path
         if path not in ('/api/login', '/api/change-password', '/api/marks', '/workbench/auth',
-                        '/api/mms/login', '/api/mms/change-password'):
+                        '/api/mms/login', '/api/mms/change-password', AUDIT_LOGIN_PATH):
             self._json(404, {'error': 'not found'})
             return
         ip = self.client_address[0]
@@ -1022,6 +1197,28 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(n).decode('utf-8'))
         except Exception:
             self._json(400, {'error': 'bad request'})
+            return
+        if path == AUDIT_LOGIN_PATH:
+            # 登记记录登录：仅限店长账号 zbc（唯一 store=all），独立限流桶
+            if rate_limited_key(ip, 'audit_login', 5):
+                self._json(429, {'error': '尝试过于频繁，请 1 分钟后再试'})
+                log('/audit-report/login 429 限流 ip=%s' % ip)
+                return
+            acct = str(body.get('account', '')).strip().replace(' ', '').replace('\t', '')
+            pw = str(body.get('password', ''))
+            # 登记记录专用账号/密码：从本机私密 config.json 读（不进 git、不写死在代码里）
+            _al = CFG.get('auditLogin') or {}
+            _ok = bool(_al) and hmac.compare_digest(acct.encode(), str(_al.get('account', '')).encode()) \
+                and hmac.compare_digest(pw.encode(), str(_al.get('password', '')).encode())
+            if not _ok:
+                self._json(401, {'error': '账号或密码错误，请重新输入'})
+                log('/audit-report/login 401 失败 account=%s ip=%s' % (acct or '(空)', ip))
+                return
+            token = issue_token('all')
+            body_out = json.dumps({'ok': True}, ensure_ascii=False).encode('utf-8')
+            self._send(200, body_out, ctype='application/json; charset=utf-8',
+                       headers={'Set-Cookie': self._audit_session_cookie(token)})
+            log('/audit-report/login 200 成功 account=%s ip=%s' % (acct, ip))
             return
         if path == '/workbench/auth':
             self._do_wb_auth(body)
@@ -1142,6 +1339,8 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     os.makedirs(os.path.dirname(LOG_PATH), exist_ok=True)
+    # 2026-12-09 下午：审计页改为现场生成「今天」明细（0.6s/27KB）单响应直传，
+    # 分片缓存/预热全部停用——不再常驻后台重建，省 CPU（晨哥反馈电脑负荷重）。
     srv = ThreadingHTTPServer(('0.0.0.0', PORT), Handler)
     log('售票厅启动 端口=%d 数据目录=%s' % (PORT, DATA_DIR))
     print('storyos ticket office listening on 0.0.0.0:%d' % PORT)
