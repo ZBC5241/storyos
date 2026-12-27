@@ -65,6 +65,13 @@ trap 'rm -rf "$LOCK_DIR" 2>/dev/null' EXIT
   done
   echo "✅ 双店售票厅数据新鲜"
 
+  echo "▶ 1.8 内容回退闸门（防经理号导出偶发回退冲空当日达成）【18号 2026-12-27】"
+  if ! "$PY" "$S/check_no_regress.py" "$S"; then
+    echo "[ALERT] 检出数据回退，回滚注入文件并中止推送（保留线上正确版）"
+    git checkout HEAD -- index.html data.json server/data/ljc.json 2>/dev/null
+    exit 3
+  fi
+
   echo "▶ 2. 检查变化并推送"
   # 【18号 2026-11-12】index.html(内嵌) + data.json(前端轮询) 任一变化都要推，避免漏推
   if git diff --quiet index.html data.json; then
